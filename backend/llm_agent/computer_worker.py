@@ -601,4 +601,4 @@ if __name__ == "__main__":
     obj = computer_agent()
     print('Starting in 3sec please close the vscode window.')
     time.sleep(3)
-    obj.work("fill the form's required ones with full marks and write good in the typing areas and submit it in the end")
+    obj.work("go to chrome there u will find a option to open a webpage like IITJodhpur LMS open it log me in the password is already given")

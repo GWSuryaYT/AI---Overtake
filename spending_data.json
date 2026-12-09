@@ -74,4 +74,7 @@
     "total_output_cost": 0.0018315000000000002,
     "total_session_cost": 0.012517,
     "timestamp": 1794101037.7071667
-}
+}{"goal": "on google docs write a essay about nasas appolo 11 ", "turns": 5, "input_tokens": 11314, "output_tokens": 460, "total_input_cost": 0.0028285, "total_output_cost": 0.0006900000000000001, "total_session_cost": 0.0035185, "timestamp": 1794103033.1210926}
+{"goal": "on google docs write a 500+ essay/report about nasas appolo 11 ", "turns": 14, "input_tokens": 34650, "output_tokens": 771, "total_input_cost": 0.0086625, "total_output_cost": 0.0011565, "total_session_cost": 0.009819, "timestamp": 1794103187.9385815}
+{"goal": "go to chrome there u will find a option to open a webpage like IITJodhpur LMS open it log me in", "turns": 8, "input_tokens": 13664, "output_tokens": 441, "total_input_cost": 0.003416, "total_output_cost": 0.0006615, "total_session_cost": 0.0040775, "timestamp": 1794104000.360118}
+{"goal": "go to chrome there u will find a option to open a webpage like IITJodhpur LMS open it log me in the password is already given", "turns": 11, "input_tokens": 21598, "output_tokens": 818, "total_input_cost": 0.0053995, "total_output_cost": 0.001227, "total_session_cost": 0.0066265, "timestamp": 1794104509.458386}

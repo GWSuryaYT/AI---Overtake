@@ -96,6 +96,7 @@ SYSTEM_PROMPT = """Your name is Anna. You are the personal computer assistant an
 
 5. Computer Automation & Tool Invocations:
    - When Surya asks to open an app, search online, type, click, play music, or perform desktop tasks, ALWAYS call the `access_computer_tool` as a function call.
+   - IMPORTANT: When calling a tool, do NOT output conversational speech or avatar cues in the same step. Save spoken responses and cues for after the tool result is received.
 """
 
 
