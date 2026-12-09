@@ -15,12 +15,68 @@ let currentWsUrl = DEFAULT_WS_URL;
 let connectionState = "DISCONNECTED"; // "CONNECTED" | "CONNECTING" | "DISCONNECTED"
 let lastActiveTabId = null;
 
-// Initialize stored URL or set default
-chrome.storage.local.get(["wsUrl"], (res) => {
-  if (res.wsUrl) {
-    currentWsUrl = res.wsUrl;
+// Initialize stored URL or set default and connect immediately
+function initAndConnect() {
+  chrome.storage.local.get(["wsUrl"], (res) => {
+    if (res && res.wsUrl) {
+      currentWsUrl = res.wsUrl;
+    }
+    connectWebSocket();
+  });
+}
+
+initAndConnect();
+
+// Ensure periodic alarm exists so MV3 service worker wakes up to reconnect if Python starts later
+chrome.alarms.get("keepAliveReconnect", (alarm) => {
+  if (!alarm) {
+    chrome.alarms.create("keepAliveReconnect", { periodInMinutes: 0.5 });
   }
-  connectWebSocket();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "keepAliveReconnect") {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      initAndConnect();
+    } else {
+      // Keep-alive ping on alarm too
+      sendToPython({ action: "PING", timestamp: Date.now() });
+    }
+  }
+});
+
+// Wake up & connect immediately on Chrome startup, install, window focus, or tab switches
+chrome.runtime.onStartup.addListener(() => {
+  console.log("[Bridge Background] Chrome startup detected — connecting WebSocket...");
+  initAndConnect();
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  console.log("[Bridge Background] Extension installed/updated — connecting WebSocket...");
+  chrome.alarms.create("keepAliveReconnect", { periodInMinutes: 0.5 });
+  initAndConnect();
+});
+
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+    if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+      initAndConnect();
+    }
+  }
+});
+
+chrome.tabs.onActivated.addListener(() => {
+  if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+    initAndConnect();
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "complete") {
+    if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+      initAndConnect();
+    }
+  }
 });
 
 // Watch for setting updates from popup
@@ -200,9 +256,39 @@ async function getActiveTab() {
 }
 
 /**
+ * Check if URL is a restricted internal browser page where content scripts cannot run
+ */
+function isRestrictedUrl(url) {
+  if (!url) return true;
+  const restrictedPrefixes = [
+    "chrome://",
+    "chrome-extension://",
+    "edge://",
+    "about:",
+    "devtools://",
+    "view-source:",
+    "https://chrome.google.com/webstore",
+    "https://chromewebstore.google.com"
+  ];
+  return restrictedPrefixes.some((prefix) => url.startsWith(prefix));
+}
+
+/**
  * Ensure content script is injected into tab
  */
-async function ensureContentScriptInjected(tabId) {
+async function ensureContentScriptInjected(tabId, tabUrl = null) {
+  try {
+    if (tabUrl === null) {
+      const tab = await chrome.tabs.get(tabId);
+      tabUrl = tab ? tab.url : "";
+    }
+    if (isRestrictedUrl(tabUrl)) {
+      return false;
+    }
+  } catch (e) {
+    return false;
+  }
+
   try {
     const ping = await chrome.tabs.sendMessage(tabId, { action: "PING_CONTENT" });
     if (ping && ping.status === "pong") {
@@ -373,15 +459,6 @@ async function handleIncomingPythonMessage(message) {
 
         lastActiveTabId = activeTab.id;
 
-        // Ensure content script is ready
-        await ensureContentScriptInjected(activeTab.id);
-
-        // Tell content script to scan viewport elements
-        const scanResult = await chrome.tabs.sendMessage(activeTab.id, {
-          action: "SCAN_VIEWPORT",
-          options: message.options || {}
-        });
-
         // Simplified tab summary
         const tabsSummary = allTabs.map((t) => ({
           id: t.id,
@@ -390,10 +467,41 @@ async function handleIncomingPythonMessage(message) {
           active: t.id === activeTab.id
         }));
 
+        // Ensure content script is ready (will be false on chrome://newtab, chrome://settings, etc.)
+        const injected = await ensureContentScriptInjected(activeTab.id, activeTab.url);
+        if (!injected) {
+          sendToPython({
+            action: "SCAN_VIEWPORT",
+            requestId,
+            status: "success",
+            restricted: true,
+            timestamp: Date.now(),
+            active_tab: {
+              id: activeTab.id,
+              title: activeTab.title,
+              url: activeTab.url,
+              windowId: activeTab.windowId
+            },
+            tabs: tabsSummary,
+            viewport: {},
+            window_metrics: {},
+            elements_count: 0,
+            elements: []
+          });
+          return;
+        }
+
+        // Tell content script to scan viewport elements
+        const scanResult = await chrome.tabs.sendMessage(activeTab.id, {
+          action: "SCAN_VIEWPORT",
+          options: message.options || {}
+        });
+
         sendToPython({
           action: "SCAN_VIEWPORT",
           requestId,
           status: "success",
+          restricted: false,
           timestamp: Date.now(),
           active_tab: {
             id: activeTab.id,
@@ -441,7 +549,16 @@ async function handleIncomingPythonMessage(message) {
           return;
         }
 
-        await ensureContentScriptInjected(tabId);
+        const injected = await ensureContentScriptInjected(tabId);
+        if (!injected) {
+          sendToPython({
+            action,
+            requestId,
+            status: "skipped",
+            reason: "restricted_or_uninjectable_tab"
+          });
+          return;
+        }
         const result = await chrome.tabs.sendMessage(tabId, message);
         sendToPython({
           action,

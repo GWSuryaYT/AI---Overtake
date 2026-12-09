@@ -32,6 +32,7 @@ class Web_layer_perser:
         # Client connection management
         self.active_client: Optional[websockets.WebSocketServerProtocol] = None
         self._client_lock = threading.Lock()
+        self._connected_event = threading.Event()
 
         # Request-Response futures correlation
         self._pending_requests: Dict[str, asyncio.Future] = {}
@@ -90,6 +91,7 @@ class Web_layer_perser:
         """Handles incoming Chrome extension connections."""
         with self._client_lock:
             self.active_client = websocket
+            self._connected_event.set()
         remote = websocket.remote_address
         logger.info(f"[Bridge] Chrome Extension connected from {remote}")
 
@@ -106,6 +108,7 @@ class Web_layer_perser:
             with self._client_lock:
                 if self.active_client == websocket:
                     self.active_client = None
+                    self._connected_event.clear()
 
     def _dispatch_incoming_message(self, data: Dict[str, Any]):
         """Dispatches incoming message from Chrome to waiting futures or handlers."""
@@ -135,6 +138,12 @@ class Web_layer_perser:
         """Returns True if the Chrome Extension is currently connected."""
         with self._client_lock:
             return self.active_client is not None
+
+    def wait_for_connection(self, timeout: float = 3.0) -> bool:
+        """Waits up to `timeout` seconds for the Chrome Extension WebSocket handshake."""
+        if self.is_connected():
+            return True
+        return self._connected_event.wait(timeout=timeout)
 
     def send_command(self, action: str, timeout: float = 5.0, **kwargs) -> Dict[str, Any]:
         """

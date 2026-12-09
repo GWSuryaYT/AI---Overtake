@@ -280,6 +280,10 @@ class computer_agent:
 
                 # ── STEP 1: Scan UI elements (Web Bridge or Desktop) ──
                 is_chrome_active = "chrome" in _get_foreground_window_name().lower()
+                if is_chrome_active and not self.web_perser.is_connected():
+                    print("Chrome is active; waiting up to 2.5s for WebSocket bridge handshake...")
+                    self.web_perser.wait_for_connection(timeout=2.5)
+
                 use_web_bridge = is_chrome_active and self.web_perser.is_connected()
                 is_web_mode = False
 
@@ -291,7 +295,7 @@ class computer_agent:
                         print(f"Web scan: {len(raw_elements)} elements in {scan_ms:.0f}ms")
                         is_web_mode = True
                     else:
-                        print("Web scan returned 0 elements, falling back to desktop scan...")
+                        print("Web scan returned 0 elements (e.g. chrome://newtab or restricted page), falling back to desktop scan...")
                         raw_elements, scan_ms = scan_desktop(max_depth=25)
                 else:
                     print("Scanning UI elements via universal desktop scanner...")
@@ -601,4 +605,4 @@ if __name__ == "__main__":
     obj = computer_agent()
     print('Starting in 3sec please close the vscode window.')
     time.sleep(3)
-    obj.work("go to chrome there u will find a option to open a webpage like IITJodhpur LMS open it log me in the password is already given")
+    obj.work("")
