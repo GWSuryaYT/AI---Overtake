@@ -12,8 +12,8 @@ import json
 from PIL import Image, ImageDraw
 import webbrowser
 
-from computer_layer_perser import scan_desktop
-from web_layer_perser import get_web_parser
+from .computer_layer_perser import scan_desktop
+from .web_layer_perser import get_web_parser
 
 from pathlib import Path
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")

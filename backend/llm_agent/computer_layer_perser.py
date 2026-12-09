@@ -204,26 +204,27 @@ def scan_desktop(max_depth: int = 25):
         for child in children:
             traverse(child, current_depth + 1, window_hwnd, win_name)
 
-    for hwnd, win_rect in z_windows:
-        # 1. Skip completely covered windows
-        if is_rect_fully_occluded(win_rect, covered_regions):
-            continue
+    with auto.UIAutomationInitializerInThread():
+        for hwnd, win_rect in z_windows:
+            # 1. Skip completely covered windows
+            if is_rect_fully_occluded(win_rect, covered_regions):
+                continue
 
-        control_window = auto.ControlFromHandle(hwnd)
-        if not control_window or not control_window.Exists(0, 0):
-            continue
+            control_window = auto.ControlFromHandle(hwnd)
+            if not control_window or not control_window.Exists(0, 0):
+                continue
 
-        c_wrect = control_window.BoundingRectangle
-        if not is_on_screen(c_wrect) or control_window.IsOffscreen:
-            continue
+            c_wrect = control_window.BoundingRectangle
+            if not is_on_screen(c_wrect) or control_window.IsOffscreen:
+                continue
 
-        win_name = (control_window.Name or control_window.ClassName or "Window").strip()
+            win_name = (control_window.Name or control_window.ClassName or "Window").strip()
 
-        # 2. Traverse window controls with recursive branch pruning
-        traverse(control_window, 1, hwnd, win_name)
+            # 2. Traverse window controls with recursive branch pruning
+            traverse(control_window, 1, hwnd, win_name)
 
-        # 3. Add to occluding regions for windows underneath
-        covered_regions.append(win_rect)
+            # 3. Add to occluding regions for windows underneath
+            covered_regions.append(win_rect)
 
     elapsed_ms = (time.perf_counter() - start_time) * 1000
     return elements, elapsed_ms
