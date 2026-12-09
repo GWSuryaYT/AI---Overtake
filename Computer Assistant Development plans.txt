@@ -1,0 +1,5 @@
+ANNA- Computer Assistant Development plans:
+
+Fixing the function call of the ollama_client cause it sometime not returning function calls (cause I asked it to return [text:.. , text:..] type thing so It not doing functioncalls then) ✅
+
+Adding a better memory system into our ai char.
