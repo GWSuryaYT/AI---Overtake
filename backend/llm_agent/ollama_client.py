@@ -26,6 +26,20 @@ save_context_tool = {
     }
 }
 
+
+#please make it ready by tmr **goodnight** !!
+instant_commands = {
+    "type": "function",
+    "nane": "instant_commands",
+    "description": "This function let you control the computer environment for quick actions such as: Volume, Mute, Screen_brightness",
+    "parameters" : {
+        "type": "object",
+
+    }
+}
+
+
+
 access_computer_tool = {
     "type": "function",
     "name": "access_computer_tool",

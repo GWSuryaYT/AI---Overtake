@@ -2,4 +2,12 @@ ANNA- Computer Assistant Development plans:
 
 Fixing the function call of the ollama_client cause it sometime not returning function calls (cause I asked it to return [text:.. , text:..] type thing so It not doing functioncalls then) ✅
 
+Adding more commands and functions like email summary, calenders, reminders etc.
+
+Commands: {
+    Audio & Display Control: Tools to adjust system volume, mute/unmute or change screen brightness.
+    Media Playback: Direct media key triggers (play/pause, next/previous track) so she can control your music instantly while you study or work.
+    Power & Window Management: Commands to lock the screen, put the PC to sleep, minimize all windows ("focus mode"), or close a specific frozen process.
+}
+
 Adding a better memory system into our ai char.
