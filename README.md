@@ -12,6 +12,9 @@ The frontend features a fully rigged and animated 3D anime avatar (VRM format) t
 * **Next-Gen Hybrid Computer Worker (Vision + UI Layer Parser):** Combines raw visual screenshot comprehension with a native desktop accessibility parser. The assistant reads structured UI elements (buttons, inputs, dropdowns) directly for pixel-perfect interactions, while seamlessly utilizing full visual vision for custom web layouts, canvases, and rich UI elements that lack traditional accessibility hooks.
 * **Chrome Web Automation Bridge (Manifest V3 Extension):** A bidirectional WebSocket bridge linking Chrome directly with `computer_worker.py`. Scans visible interactive web elements, pre-computes exact OS-level screen coordinates for PyAutoGUI, and projects an animated neon blue gradient border around the viewport while the agent is actively thinking or working.
 * **Session Cost & Token Tracking:** Built-in usage tracking that monitors prompt and output tokens turn-by-turn during computer automation and calculates estimated expenditure logged to `spending_data.json`.
+* **Instant System Controls & Function Calling:** Both Gemini and local Ollama can execute Windows commands (`command_handler.py`) and receive real action results—covering volume, mute/unmute, screen brightness, screenshots, and Snipping Tool screen recording (uses `Win+Shift+R` with an automatic full-screen PyAutoGUI drag to start, and hands off to `computer_worker.py` to click Stop).
+* **WhatsApp & Discord Messaging (`send_file_or_msg_tool`):** Routes file transfers, text messages, and replies through `computer_worker.py`. On WhatsApp Web, it opens Chrome with Surya's profile, navigates to `web.whatsapp.com`, and falls back cleanly if a login/QR screen appears. Reading and summarizing WhatsApp messages also runs via `computer_worker.py`.
+* **Multi-Account Gmail Integration (`gmail_tool`):** Read, summarize, send, and reply to threaded emails across multiple Gmail accounts via the official Gmail API (`gmail_handler.py`) using OAuth 2.0 desktop credentials with automatic token refresh.
 * **3D Animated Avatar:** Uses `three-vrm` to render a 3D avatar on your desktop.
 * **Real-time Lip Sync:** Analyzes the generated speech audio in real-time to match the avatar's mouth movements (visemes).
 * **Contextual Animations & Facial Emotions:** Blends expressive facial blendshapes, gaze tracking, and contextual animations (Idle, Listening, Thinking, Talking, Waving) retargeted from Mixamo.
@@ -110,6 +113,46 @@ For high-speed web automation, AI Overtake includes a dedicated **Manifest V3 Ch
 * **Zero-Guessing PyAutoGUI Coordinates:** Translates DOM bounding rects directly to physical monitor screen coordinates `(center_x, center_y)` for instant native mouse clicks.
 * **Instant Fallback:** If Chrome is not focused or the extension is offline, the agent automatically falls back to universal desktop accessibility (`computer_layer_perser.py`).
 
+### 📧 Gmail API Setup (Multi-Account Email Control)
+
+AI Overtake uses the official Gmail API (`backend/llm_agent/gmail_handler.py`) to read, summarize, send, and reply to emails across one or more Gmail accounts.
+
+#### **1. Create a Google Cloud Project & Enable Gmail API**
+1. Go to the [Google Cloud Console](https://console.cloud.google.com/).
+2. Create a new project (or select an existing one).
+3. Navigate to **APIs & Services → Library**, search for **Gmail API**, and click **Enable**.
+
+#### **2. Configure the OAuth Consent Screen**
+1. Go to **Google Auth Platform → Branding / Audience** (or **APIs & Services → OAuth consent screen**).
+2. Choose **External** and fill in the required app name and email fields.
+3. Under **Test users**, add every Gmail address you want the assistant to access (while the app is in Testing mode, only listed test users can sign in).
+
+#### **3. Create & Download Desktop OAuth Credentials**
+1. Go to **APIs & Services → Credentials** (or **Google Auth Platform → Clients**).
+2. Click **Create Credentials → OAuth client ID**.
+3. Set **Application type** to **Desktop app**, give it a name, and click **Create**.
+4. Download the generated JSON file, rename it to `client_secret.json`, and place it in:
+   ```text
+   backend/llm_agent/client_secret.json
+   ```
+
+#### **4. Configure Your Accounts & Authenticate**
+1. Update `DEFAULT_ACCOUNT`, `KNOWN_ACCOUNTS`, and `ACCOUNT_ALIASES` at the top of `backend/llm_agent/gmail_handler.py` with your own Gmail addresses and nicknames.
+2. Install the Gmail dependencies (if not already installed):
+   ```powershell
+   backend\venv\Scripts\pip.exe install google-api-python-client google-auth-oauthlib google-auth-httplib2
+   ```
+3. Run the one-time sign-in for all configured accounts:
+   ```powershell
+   backend\venv\Scripts\python.exe backend\llm_agent\gmail_handler.py --auth all
+   ```
+   *(Or sign in to one account at a time with `--auth you@gmail.com`.)*
+4. Each account's OAuth token is saved separately inside `backend/llm_agent/gmail_tokens/` (already gitignored alongside `client_secret.json`) and refreshes automatically.
+5. Check authentication status anytime with:
+   ```powershell
+   backend\venv\Scripts\python.exe backend\llm_agent\gmail_handler.py --status
+   ```
+
 ---
 
 ## 💰 Token Usage & Cost Estimation Notice
@@ -141,7 +184,9 @@ The Computer Worker (`computer_worker.py`) performs multimodal visual reasoning 
   * `/backend/llm_agent/computer_worker.py` - Autonomous GUI agent using Gemini vision + PyAutoGUI to interact with desktop and web apps.
   * `/backend/llm_agent/web_layer_perser.py` - Local WebSocket server bridge communicating directly with the Chrome Extension.
   * `/backend/llm_agent/computer_layer_perser.py` - Windows UI Automation desktop accessibility parser.
-  * `/backend/llm_agent/ollama_client.py` - LLM interaction logic supporting Ollama and Gemini fallback.
+  * `/backend/llm_agent/command_handler.py` - Instant Windows controls (volume, mute/unmute, brightness, screenshots, and Snipping Tool recording).
+  * `/backend/llm_agent/gmail_handler.py` - Multi-account Gmail API integration (OAuth 2.0, list/read/summarize/send/reply emails).
+  * `/backend/llm_agent/ollama_client.py` - LLM interaction logic supporting Ollama and Gemini with structured tool calling and `function_result` feedback.
   * `/backend/llm_agent/storage.py` & `/backend/llm_agent/chunker.py` - Context storage and chunking utilities.
 * `/frontend/src` - The Vite + Three.js application driving the VRM model, lip-sync, and animations.
 * `/frontend/main.cjs` - The Electron main process script configuring the transparent, borderless desktop window.

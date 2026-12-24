@@ -231,8 +231,9 @@ class computer_agent:
     def open_web(self, web: str):
         webbrowser.open(web)
 
-    def work(self, goal: str):
+    def work(self, goal: str) -> str:
         turn = 1
+        final_status = "Incomplete: stopped before completion."
         session_tokens = {
             'input_tokens': 0,
             'output_tokens': 0,
@@ -263,7 +264,8 @@ class computer_agent:
                 "- Background windows are listed by name only (they do not have element IDs).\n"
                 "- Switch windows using: hot_key='alt+tab', open_app='<name>', or open_website='<url>'.\n"
                 "- 'open_website' opens browser URLs directly. Do not launch Chrome manually first.\n"
-                "- In google chrome always use Narayan Chandra profile it have premium features.\n"
+                "- Unless the goal specifies a Chrome profile (for example, Surya's profile for WhatsApp Web), use the Narayan Chandra profile.\n"
+                "- If a goal specifies a login fallback (e.g., WhatsApp QR code/login screen), call action='complete' immediately and state the fallback reason in thought.\n"
                 "- Offload workspace writing/coding to built-in AI (e.g. Gemini button in Docs, Antigravity for code).\n\n"
                 "TEXT FIELDS:\n"
                 "- =\"value\" shows existing contents. Empty = no value.\n"
@@ -526,11 +528,13 @@ class computer_agent:
                 elif command.action == ActionType.COMPLETE:
                     if self.web_perser.is_connected():
                         self.web_perser.set_worker_status(False)
+                    final_status = f"Completed: {command.thought}"
                     complete = True
                     break
 
                 else:
                     print(f"Unknown action: {command.action}")
+                    final_status = f"Stopped due to unknown action: {command.action}"
                     break
 
                 time.sleep(1.5)
@@ -538,6 +542,10 @@ class computer_agent:
 
         except KeyboardInterrupt:
             print("\nExecution interrupted by user.")
+            final_status = "Interrupted by user."
+        except Exception as e:
+            print(f"\nExecution error: {e}")
+            final_status = f"Error during computer task: {e}"
 
         finally:
             if hasattr(self, 'web_perser') and self.web_perser.is_connected():
@@ -568,6 +576,8 @@ class computer_agent:
             print(f'Total tokens: {session_tokens["input_tokens"]} in / {session_tokens["output_tokens"]} out')
             print(f'Estimated cost: ${total_session_cost:.6f}')
             print('Saved to spending_data.json')
+
+        return final_status
 
     def _save_debug_screenshot(self, command: UIAction, id_remap: dict, raw_element_map: dict, screenshot: Image.Image, turn: int, session_dir: Path):
         """Save a turn-specific debug screenshot highlighting the targeted element or box_2d region."""
