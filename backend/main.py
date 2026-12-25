@@ -1,33 +1,56 @@
+from contextlib import asynccontextmanager
 import re
 import json
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 import uvicorn
 import asyncio
-from llm_agent.ollama_client import generate_response_stream
+from llm_agent.memory_manager import generate_index_md, review_pending_playbook
+from llm_agent.ollama_client import (
+    AgentSession,
+    consolidate_session,
+    generate_response_stream,
+    local_model,
+    reset_session,
+)
+from llm_agent.storage import sync_vault
 from audio_processing.stt import transcribe_audio
 from audio_processing.tts import synthesize_speech
 
-app = FastAPI(title="Project Ai - Automation Backend")
+_background_tasks: set[asyncio.Task] = set()
 
-@app.on_event("startup")
-async def on_startup():
+
+def _spawn_consolidation(session: AgentSession) -> None:
+    task = asyncio.create_task(consolidate_session(session))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     try:
         from remote_bridge import start_remote_bridge
-        asyncio.create_task(start_remote_bridge())
+        bridge_task = asyncio.create_task(start_remote_bridge())
+        _background_tasks.add(bridge_task)
+        bridge_task.add_done_callback(_background_tasks.discard)
         print("🚀 [Backend] Remote bridge background task initialized")
     except Exception as e:
         print(f"⚠️ [Backend] Could not start remote bridge: {e}")
+    yield
+    # Flush any pending consolidation tasks cleanly on shutdown
+    if _background_tasks:
+        await asyncio.gather(*list(_background_tasks), return_exceptions=True)
 
-#do u want to use ollama's local models:
-local_model = False
+
+app = FastAPI(title="Project Ai - Automation Backend", lifespan=lifespan)
 
 @app.get("/")
 def read_root():
-    return {"status": "ok", "message": "Project Ai - Automation Backend Running"}
+    return {"status": "ok", "local_model": local_model, "message": "Project Ai - Automation Backend Running"}
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
+    session = AgentSession()
     hands_free_mode = False
     last_chunk_hands_free = None
     try:
@@ -75,6 +98,24 @@ async def websocket_endpoint(websocket: WebSocket):
                             hands_free_mode = data.get("enabled", False)
                             print(f"[WS] Hands-free mode set to: {hands_free_mode}")
                             continue
+                        elif msg_type == "reset_session":
+                            reset_session(session)
+                            await websocket.send_text(json.dumps({"type": "status", "message": "Session reset."}))
+                            continue
+                        elif msg_type == "review_playbooks":
+                            summary = await asyncio.to_thread(
+                                review_pending_playbook,
+                                data.get("action", "list"),
+                                data.get("filename", ""),
+                                not local_model,
+                            )
+                            await websocket.send_text(json.dumps({"type": "playbooks", "message": summary}))
+                            continue
+                        elif msg_type == "sync_vault":
+                            stats = await asyncio.to_thread(sync_vault, not local_model)
+                            await asyncio.to_thread(generate_index_md)
+                            await websocket.send_text(json.dumps({"type": "sync", "stats": stats}))
+                            continue
                 except (json.JSONDecodeError, TypeError):
                     pass
                 
@@ -117,7 +158,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 if wav_bytes:
                     await websocket.send_bytes(wav_bytes)
 
-            async for raw_chunk in generate_response_stream(user_text):
+            async for raw_chunk in generate_response_stream(user_text, session=session):
                 events = parser.parse_chunk(raw_chunk)
                 for evt_type, data in events:
                     if evt_type == "cue":
@@ -158,10 +199,12 @@ async def websocket_endpoint(websocket: WebSocket):
             
     except WebSocketDisconnect:
         print("Client disconnected")
+        _spawn_consolidation(session)
     except Exception as e:
         print(f"WebSocket error: {e}")
         import traceback
         traceback.print_exc()
+        _spawn_consolidation(session)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8000)

@@ -1,72 +1,103 @@
 import re
 
+_PROTECT_URL_RE = re.compile(r"https?://\S+|\b[\w.+-]+@[\w-]+\.[\w.-]+\b|\b\w+\.\w+(?:\.\w+)+\b|\d+\.\d+")
+_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$", re.MULTILINE)
+
 
 class Chunky:
-
     def __init__(self):
         print("[Success] Loaded Chunky")
 
+    def _split_sentences_safe(self, text: str) -> list[str]:
+        """Split text into sentences without breaking URLs, emails, domains, or decimals."""
+        placeholders: dict[str, str] = {}
+
+        def _mask(match: re.Match) -> str:
+            token = f"__PROTECTED_{len(placeholders)}__"
+            placeholders[token] = match.group(0)
+            return token
+
+        masked = _PROTECT_URL_RE.sub(_mask, text.strip())
+        raw_parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])", masked)
+        sentences: list[str] = []
+        for part in raw_parts:
+            restored = part.strip()
+            if not restored:
+                continue
+            for token, original in placeholders.items():
+                restored = restored.replace(token, original)
+            sentences.append(restored)
+        return sentences
+
+    def _split_by_headings(self, text: str) -> list[str]:
+        """Split Markdown text into heading-scoped sections, ignoring '#' inside code fences."""
+        heading_positions: list[int] = []
+        in_fence = False
+        offset = 0
+        for line in text.splitlines(keepends=True):
+            stripped = line.lstrip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+            elif not in_fence and re.match(r"^#{1,3}\s+.+", line):
+                heading_positions.append(offset)
+            offset += len(line)
+
+        if not heading_positions:
+            return [text.strip()] if text.strip() else []
+
+        sections: list[str] = []
+        if heading_positions[0] > 0:
+            preamble = text[: heading_positions[0]].strip()
+            if preamble:
+                sections.append(preamble)
+
+        for idx, start in enumerate(heading_positions):
+            end = heading_positions[idx + 1] if idx + 1 < len(heading_positions) else len(text)
+            section = text[start:end].strip()
+            if section:
+                sections.append(section)
+        return sections
+
     def chunk_maker(
-        self, paragraph: str, overlap: int = 10, chunk_size: int = 30
+        self, paragraph: str, overlap: int = 40, chunk_size: int = 250
     ) -> list[str]:
+        """Markdown-heading-aware chunker with URL/email/decimal-safe sentence fallback."""
+        if not paragraph or not paragraph.strip():
+            return []
 
-        # now lets split in full stops to get a list of texts to make them chunks:
-        # UPGRADE: Uses regex lookbehind to keep sentence punctuation (.!?) and handles missing spaces after periods cleanly
-        sentence_list = [
-            s.strip()
-            for s in re.split(r"(?<=[.!?])", paragraph.strip())
-            if s.strip()
-        ]
+        all_chunks: list[str] = []
+        for section in self._split_by_headings(paragraph):
+            if len(section.split()) <= chunk_size:
+                all_chunks.append(section)
+                continue
 
-        # now from these sentence list we will pick 1 sentence and keep adding them until chunk_size fills in:
-        all_chunks = []
-        # UPGRADE: Track sentences as a list to assemble clean strings without double periods or spacing bugs
-        current_chunk_sentences = []
-        current_word_count = 0
+            sentence_list = self._split_sentences_safe(section)
+            current_chunk_sentences: list[str] = []
+            current_word_count = 0
 
-        for sentence in sentence_list:
+            for sentence in sentence_list:
+                sentence_words = len(sentence.split())
+                if (
+                    current_word_count + sentence_words > chunk_size
+                    and current_chunk_sentences
+                ):
+                    all_chunks.append(" ".join(current_chunk_sentences))
+                    overlap_sentences: list[str] = []
+                    overlap_words = 0
+                    for prev_sentence in reversed(current_chunk_sentences):
+                        prev_words = len(prev_sentence.split())
+                        if overlap_words + prev_words <= overlap or not overlap_sentences:
+                            overlap_sentences.insert(0, prev_sentence)
+                            overlap_words += prev_words
+                        else:
+                            break
+                    current_chunk_sentences = overlap_sentences
+                    current_word_count = overlap_words
 
-            # how many words are there in the text_chunk yet?
-            # UPGRADE: Calculate length of the incoming sentence to check if adding it will breach chunk_size
-            sentence_words = len(sentence.split())
+                current_chunk_sentences.append(sentence)
+                current_word_count += sentence_words
 
-            # now if words of the chunk alr reached more than the chunk_size then just give it some info about last line over_lap words and its good to go store it in a database.
-            # UPGRADE: Triggers chunk creation before adding the sentence if it would exceed chunk_size
-            if (
-                current_word_count + sentence_words > chunk_size
-                and current_chunk_sentences
-            ):
-
-                # first append the text to the list:
-                text_chunk = " ".join(current_chunk_sentences)
-                all_chunks.append(text_chunk)
-
-                # now we will refresh the text_chunk like take the overlap part and then add the sentence of the current loop which will repeat again until sentences end:
-                # UPGRADE: Overlap is now sentence-aware so complete sentences are kept instead of cutting off middle words
-                overlap_sentences = []
-                overlap_words = 0
-
-                # backtrack from recent sentences to fill the overlap budget cleanly
-                for prev_sentence in reversed(current_chunk_sentences):
-                    prev_words = len(prev_sentence.split())
-                    if (
-                        overlap_words + prev_words <= overlap
-                        or not overlap_sentences
-                    ):
-                        overlap_sentences.insert(0, prev_sentence)
-                        overlap_words += prev_words
-                    else:
-                        break
-
-                current_chunk_sentences = overlap_sentences
-                current_word_count = overlap_words
-
-            # now if words are less than the chunk_size then we will add another sentence:
-            current_chunk_sentences.append(sentence)
-            current_word_count += sentence_words
-
-        # after all sentences ended the if/else command cant run so we need to append the text_chunk ourselvs dosent matter size this time:
-        if current_chunk_sentences:
-            all_chunks.append(" ".join(current_chunk_sentences))
+            if current_chunk_sentences:
+                all_chunks.append(" ".join(current_chunk_sentences))
 
         return all_chunks

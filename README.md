@@ -11,6 +11,7 @@ The frontend features a fully rigged and animated 3D anime avatar (VRM format) t
 * **Autonomous Computer Worker (GUI Automation):** Powered by Gemini vision models (`gemini-3.1-flash-lite`) and PyAutoGUI, allowing the assistant to visually inspect your desktop, click elements via normalized bounding boxes, type text, open apps, scroll, and complete complex multi-step goals autonomously.
 * **Next-Gen Hybrid Computer Worker (Vision + UI Layer Parser):** Combines raw visual screenshot comprehension with a native desktop accessibility parser. The assistant reads structured UI elements (buttons, inputs, dropdowns) directly for pixel-perfect interactions, while seamlessly utilizing full visual vision for custom web layouts, canvases, and rich UI elements that lack traditional accessibility hooks.
 * **Chrome Web Automation Bridge (Manifest V3 Extension):** A bidirectional WebSocket bridge linking Chrome directly with `computer_worker.py`. Scans visible interactive web elements, pre-computes exact OS-level screen coordinates for PyAutoGUI, and projects an animated neon blue gradient border around the viewport while the agent is actively thinking or working.
+* **Shared Obsidian Vault Memory (Hybrid RAG + Scoped Playbooks):** Uses a single human-editable `vault/` folder as the source of truth shared between Anna (`ollama_client.py`) and `computer_worker.py`—backed by SQLite FTS5 (BM25), separate cosine ChromaDB collections (`knowledge` and `episodes`), `[[wikilinks]]`, verified app playbooks, and human-reviewed quirk staging.
 * **Session Cost & Token Tracking:** Built-in usage tracking that monitors prompt and output tokens turn-by-turn during computer automation and calculates estimated expenditure logged to `spending_data.json`.
 * **Instant System Controls & Function Calling:** Both Gemini and local Ollama can execute Windows commands (`command_handler.py`) and receive real action results—covering volume, mute/unmute, screen brightness, screenshots, and Snipping Tool screen recording (uses `Win+Shift+R` with an automatic full-screen PyAutoGUI drag to start, and hands off to `computer_worker.py` to click Stop).
 * **WhatsApp & Discord Messaging (`send_file_or_msg_tool`):** Routes file transfers, text messages, and replies through `computer_worker.py`. On WhatsApp Web, it opens Chrome with Surya's profile, navigates to `web.whatsapp.com`, and falls back cleanly if a login/QR screen appears. Reading and summarizing WhatsApp messages also runs via `computer_worker.py`.
@@ -155,6 +156,31 @@ AI Overtake uses the official Gmail API (`backend/llm_agent/gmail_handler.py`) t
 
 ---
 
+### 🧠 Shared Obsidian Vault Memory System
+
+AI Overtake uses one shared Obsidian-compatible folder (`vault/`) as its single source of truth—with **orchestrator owns writes, worker reads and proposes**:
+
+```text
+vault/
+├── MEMORY.md             # Core profile & defaults (always loaded)
+├── INDEX.md              # Auto-generated Map of Content with Obsidian wikilinks
+├── notes/                # Atomic Zettelkasten notes (facts, preferences, entities)
+├── playbooks/            # Verified, short app/domain SOPs (e.g. web.whatsapp.com.md)
+├── playbooks_pending/    # Deduplicated draft quirks proposed by computer_worker
+├── runs/                 # Episodic logs from finished computer_worker runs
+└── archive/              # Superseded preferences kept for history
+```
+
+* **Hybrid Retrieval (`storage.py`):** Combines **SQLite FTS5** (stopword-filtered BM25, `AND`-first with `OR` fallback) and **ChromaDB cosine collections** (`knowledge` and `episodes`, using `gemini-embedding-2` at 768 dims) fused with Reciprocal Rank Fusion (`k=60`), recency/access boosts, and 1-hop `[[wikilink]]` expansion. Edits or deletions made directly in Obsidian sync incrementally via `sha256` hashes, and offline notes saved under `LOCAL_MODEL=true` are automatically backfilled when embeddings are enabled again.
+* **Scoped Memory Separation:**
+  * **Anna (`ollama_client.py`)** keeps a cache-friendly static system prefix, sends `MEMORY.md` only on turn 1 or when changed, deduplicates retrieved note IDs across Gemini `previous_interaction_id` turns, and manages memory via `vault_search`, `vault_read`, `vault_upsert`, `vault_forget`, and `playbook_review`.
+  * **Personal vs. Worker Routing:** Personal/identity facts (e.g., birthday, name, college, routine) are routed to `## Identity & Routine` (Anna-only), while worker-scoped preferences/defaults/aliases go to `## Paths & Defaults`, `## UI Preferences`, or `## Accounts & Aliases`.
+  * **Computer Worker (`computer_worker.py`)** pulls only its scoped `MEMORY.md` sections, one-time vault note hints, and matching verified playbooks (cached per active window/URL). It tracks short-term progress with 4 full recent steps + 12 numbered milestones + pinned `memo` notes, catches repeat and `A → B → A → B` loops, logs every run into `episodes`, and stages newly discovered quirks into `vault/playbooks_pending/` instead of overwriting verified playbooks.
+* **Sleep-Time Consolidation:** On WebSocket disconnect (and flushed cleanly on FastAPI shutdown), `consolidate_session()` captures missed explicit rules, syncs Obsidian edits, and refreshes `vault/INDEX.md`.
+* **Optional WebSocket Controls:** Clients can also send `{"type": "reset_session"}`, `{"type": "review_playbooks", "action": "list"|"approve"|"dismiss", "filename": "..."}`, or `{"type": "sync_vault"}`.
+
+---
+
 ## 💰 Token Usage & Cost Estimation Notice
 
 The Computer Worker (`computer_worker.py`) performs multimodal visual reasoning by sending desktop screenshots on every turn:
@@ -186,8 +212,10 @@ The Computer Worker (`computer_worker.py`) performs multimodal visual reasoning 
   * `/backend/llm_agent/computer_layer_perser.py` - Windows UI Automation desktop accessibility parser.
   * `/backend/llm_agent/command_handler.py` - Instant Windows controls (volume, mute/unmute, brightness, screenshots, and Snipping Tool recording).
   * `/backend/llm_agent/gmail_handler.py` - Multi-account Gmail API integration (OAuth 2.0, list/read/summarize/send/reply emails).
-  * `/backend/llm_agent/ollama_client.py` - LLM interaction logic supporting Ollama and Gemini with structured tool calling and `function_result` feedback.
-  * `/backend/llm_agent/storage.py` & `/backend/llm_agent/chunker.py` - Context storage and chunking utilities.
+  * `/backend/llm_agent/ollama_client.py` - LLM interaction logic supporting Ollama and Gemini with structured tool calling, vault tools, scoped `MEMORY.md` routing, and session consolidation.
+  * `/backend/llm_agent/memory_manager.py` - Shared vault bridge managing `MEMORY.md`, word-boundary playbook matching/merging, `playbooks_pending/` review, unified worker memory packs, run logging, and `INDEX.md`.
+  * `/backend/llm_agent/storage.py` & `/backend/llm_agent/chunker.py` - SQLite FTS5 + cosine ChromaDB (`knowledge` / `episodes`) hybrid search, incremental `sha256` vault sync, tombstones, superseding, and Markdown-heading-aware chunking.
+* `/vault` - Human-editable Obsidian vault (`MEMORY.md`, `INDEX.md`, `notes/`, `playbooks/`, `playbooks_pending/`, `runs/`, `archive/`).
 * `/frontend/src` - The Vite + Three.js application driving the VRM model, lip-sync, and animations.
 * `/frontend/main.cjs` - The Electron main process script configuring the transparent, borderless desktop window.
 * `/frontend/public/models` - Place your `.vrm` 3D avatars here.

@@ -6,6 +6,7 @@ thread-safe methods for scanning viewport elements, translating coordinates, and
 """
 
 import asyncio
+from concurrent.futures import Future as ThreadFuture, TimeoutError as FutureTimeoutError
 import json
 import logging
 import threading
@@ -34,8 +35,9 @@ class Web_layer_perser:
         self._client_lock = threading.Lock()
         self._connected_event = threading.Event()
 
-        # Request-Response futures correlation
-        self._pending_requests: Dict[str, asyncio.Future] = {}
+        # Request-Response futures correlation (thread-safe across caller & loop threads)
+        self._pending_requests: Dict[str, ThreadFuture] = {}
+        self._pending_lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._server = None
@@ -109,14 +111,22 @@ class Web_layer_perser:
                 if self.active_client == websocket:
                     self.active_client = None
                     self._connected_event.clear()
+            # Fail any in-flight requests immediately instead of making callers wait for timeout
+            with self._pending_lock:
+                pending = list(self._pending_requests.values())
+                self._pending_requests.clear()
+            for fut in pending:
+                if not fut.done():
+                    fut.set_exception(ConnectionError("Chrome extension disconnected during request."))
 
     def _dispatch_incoming_message(self, data: Dict[str, Any]):
         """Dispatches incoming message from Chrome to waiting futures or handlers."""
         # 1. Match requestId for pending async requests
         req_id = data.get("requestId") or data.get("id")
-        if req_id and req_id in self._pending_requests:
-            fut = self._pending_requests.pop(req_id)
-            if not fut.done():
+        if req_id:
+            with self._pending_lock:
+                fut = self._pending_requests.pop(req_id, None)
+            if fut is not None and not fut.done():
                 fut.set_result(data)
             return
 
@@ -159,8 +169,9 @@ class Web_layer_perser:
         req_id = f"py_{uuid.uuid4().hex[:8]}"
         payload = {"action": action, "requestId": req_id, **kwargs}
 
-        fut = self._loop.create_future()
-        self._pending_requests[req_id] = fut
+        fut: ThreadFuture = ThreadFuture()
+        with self._pending_lock:
+            self._pending_requests[req_id] = fut
 
         async def _send():
             with self._client_lock:
@@ -170,18 +181,20 @@ class Web_layer_perser:
             else:
                 raise ConnectionError("Active client lost before send.")
 
-        # Dispatch send onto event loop
-        asyncio.run_coroutine_threadsafe(_send(), self._loop)
-
-        # Wait on future from caller thread
-        start = time.perf_counter()
-        while not fut.done():
-            if time.perf_counter() - start > timeout:
+        # Dispatch send onto event loop using one shared deadline
+        deadline = time.perf_counter() + timeout
+        send_future = asyncio.run_coroutine_threadsafe(_send(), self._loop)
+        try:
+            send_future.result(timeout=max(0.01, deadline - time.perf_counter()))
+            return fut.result(timeout=max(0.01, deadline - time.perf_counter()))
+        except (TimeoutError, FutureTimeoutError):
+            with self._pending_lock:
                 self._pending_requests.pop(req_id, None)
-                raise TimeoutError(f"Action '{action}' timed out after {timeout}s waiting for Chrome.")
-            time.sleep(0.02)
-
-        return fut.result()
+            raise TimeoutError(f"Action '{action}' timed out after {timeout}s waiting for Chrome.")
+        except Exception:
+            with self._pending_lock:
+                self._pending_requests.pop(req_id, None)
+            raise
 
     # ── High-Level Agent Methods ─────────────────────────────────────────────
 
@@ -307,11 +320,11 @@ class Web_layer_perser:
         return self.send_command("HIGHLIGHT_ELEMENT", element_id=element_id)
 
     def stop(self):
-        """Stops the WebSocket server."""
+        """Stops the WebSocket server safely on its event loop thread."""
         self._is_running = False
-        if self._server:
-            self._server.close()
-        if self._loop:
+        if self._loop and self._loop.is_running():
+            if self._server:
+                self._loop.call_soon_threadsafe(self._server.close)
             self._loop.call_soon_threadsafe(self._loop.stop)
 
 

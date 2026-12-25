@@ -18,8 +18,10 @@ except Exception:
     except Exception:
         pass
 
-SCREEN_WIDTH = 2560
-SCREEN_HEIGHT = 1440
+try:
+    SCREEN_WIDTH, SCREEN_HEIGHT = pyautogui.size()
+except Exception:
+    SCREEN_WIDTH, SCREEN_HEIGHT = 1920, 1080
 GA_ROOT = 2  # GetAncestor flag for the root owner window
 
 INTERACTIVE_TYPES = {
@@ -185,7 +187,7 @@ def scan_desktop(max_depth: int = 25):
 
                     elements.append({
                         "id": element_id,
-                        "window": win_name[:25],
+                        "window": win_name[:80],
                         "type": short_type,
                         "name": display_name,
                         "value": value,
@@ -259,7 +261,7 @@ def save_annotated_preview(elements: list, output_path: str = "desktop_annotated
 if __name__ == "__main__":
     MAX_DEPTH = 30
 
-    print(f"Scanning 2560x1440 display with Branch Pruning (max depth = {MAX_DEPTH})...")
+    print(f"Scanning {SCREEN_WIDTH}x{SCREEN_HEIGHT} display with Branch Pruning (max depth = {MAX_DEPTH})...")
 
     time.sleep(3)
 
