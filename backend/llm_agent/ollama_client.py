@@ -19,6 +19,7 @@ from .cue_vocab import render_cue_prompt
 from .gmail_handler import Gmail_Handler
 from .memory_manager import (
     generate_index_md,
+    get_core_key_slots,
     get_core_memory,
     list_playbooks_summary,
     remove_core_memory_entry,
@@ -596,7 +597,7 @@ async def _execute_tool_call(name: str, args: dict) -> tuple[str, bool]:
 
 # ─── Config & Main Streaming Entrypoint ──────────────────────────────────────
 
-ai_client = genai.Client(api_key=os.getenv(""))
+ai_client = genai.Client(api_key=os.getenv("GEMINI_KEY"))
 
 
 async def generate_response_stream(
@@ -634,6 +635,12 @@ async def generate_response_stream(
     else:
         fresh_hits = hits
         send_core = True
+
+    core_keys = get_core_key_slots()
+    fresh_hits = [
+        h for h in fresh_hits
+        if not (h.key_slot and h.key_slot.lower() in core_keys)
+    ]
 
     for h in fresh_hits:
         active_session.injected_note_ids.add(h.note_id)
@@ -713,6 +720,9 @@ async def generate_response_stream(
                 "model": "gemini-3.5-flash-lite",
                 "stream": True,
                 "tools": ALL_TOOLS,
+                "generation_config": {
+                    "thinking_level": "minimal"
+                },
             }
             if active_session.last_interaction_id:
                 create_kwargs["previous_interaction_id"] = active_session.last_interaction_id
@@ -729,6 +739,9 @@ async def generate_response_stream(
                     model="gemini-3.5-flash-lite",
                     stream=True,
                     tools=ALL_TOOLS,
+                    generation_config={
+                        "thinking_level": "minimal"
+                    },
                 )
             else:
                 raise
@@ -803,4 +816,7 @@ async def generate_response_stream(
                 model="gemini-3.5-flash-lite",
                 stream=True,
                 tools=ALL_TOOLS,
+                generation_config={
+                    "thinking_level":"minimal"
+                }
             )

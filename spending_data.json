@@ -1,1 +1,1 @@
-{"goal": "open gmail and write a mail to suryakirand9@gmail.com saying hi.", "turns": 10, "input_tokens": 40068, "output_tokens": 537, "total_input_cost": 0.010017, "total_output_cost": 0.0008055, "total_session_cost": 0.0108225, "timestamp": 1796784516.9744768}
+{"goal": "Open Wikipedia and search for Salmon fish", "turns": 4, "status": "completed", "input_tokens": 23678, "output_tokens": 283, "total_session_cost": 0.006344000000000001, "timestamp": 1798209489.5416691}

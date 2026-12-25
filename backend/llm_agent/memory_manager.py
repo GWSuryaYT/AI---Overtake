@@ -65,6 +65,19 @@ def _trim_at_line_boundary(text: str, max_chars: int) -> str:
 
 # ─── Core Profile (MEMORY.md — shared by Anna & Worker) ─────────────────────
 
+def get_core_key_slots() -> set[str]:
+    if not MEMORY_MD.exists():
+        return set()
+    raw = MEMORY_MD.read_text(encoding="utf-8")
+    return {m.lower() for m in re.findall(r"<!--\s*key:([^>\s]+)\s*-->", raw)}
+
+
+def _strip_prompt_noise(text: str) -> str:
+    text = re.sub(r"\s*<!--.*?-->", "", text)
+    text = re.sub(r"^#\s+Core Memory\s*\n+", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
 def get_core_memory(section: Optional[str] = None, max_chars: int = 2000) -> str:
     if not MEMORY_MD.exists():
         return ""
@@ -76,6 +89,7 @@ def get_core_memory(section: Optional[str] = None, max_chars: int = 2000) -> str
             flags=re.MULTILINE | re.DOTALL | re.IGNORECASE,
         )
         text = m.group(1).strip() if m else ""
+    text = _strip_prompt_noise(text)
     return _trim_at_line_boundary(text, max_chars)
 
 

@@ -32,7 +32,12 @@ _STOPWORDS = {
     "they", "them", "this", "that", "these", "those", "am", "can", "could",
     "will", "would", "shall", "should", "may", "might", "hey", "buddy", "please",
     "lets", "let", "work", "just", "now", "like", "very", "also", "some", "any",
+    "one", "thing", "open", "opening", "web", "page", "pages",
+    "find", "search", "look", "show", "give", "tell", "go",
+    "want", "need", "help", "make", "what", "how", "when", "where", "who", "why", "which",
 }
+
+MAX_VEC_DIST_STRICT = 0.38
 
 # Resolve paths relative to project root (backend/llm_agent/storage.py -> parents[2])
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -922,10 +927,10 @@ def _extract_query_tokens(query: str) -> list[str]:
     return out[:12]
 
 
-def _fts_search(conn: sqlite3.Connection, query: str, limit: int) -> list[sqlite3.Row]:
+def _fts_search(conn: sqlite3.Connection, query: str, limit: int) -> tuple[list[sqlite3.Row], set[str], list[str]]:
     tokens = _extract_query_tokens(query)
     if not tokens:
-        return []
+        return [], set(), []
     # Try AND first for high precision, fall back to OR if too sparse
     if len(tokens) > 1:
         and_expr = " AND ".join(f'"{t}"' for t in tokens[:6])
@@ -935,17 +940,21 @@ def _fts_search(conn: sqlite3.Connection, query: str, limit: int) -> list[sqlite
                 (and_expr, limit),
             ).fetchall()
             if len(rows) >= 2:
-                return rows
+                return rows, {r["note_id"] for r in rows}, tokens
+            and_ids = {r["note_id"] for r in rows}
         except Exception:
-            pass
+            and_ids = set()
+    else:
+        and_ids = set()
     or_expr = " OR ".join(f'"{t}"' for t in tokens)
     try:
-        return conn.execute(
+        rows = conn.execute(
             "SELECT note_id, bm25(notes_fts) AS rank FROM notes_fts WHERE notes_fts MATCH ? ORDER BY rank LIMIT ?",
             (or_expr, limit),
         ).fetchall()
+        return rows, and_ids, tokens
     except Exception:
-        return []
+        return [], and_ids, tokens
 
 
 def _recency_score(date_str: str) -> float:
@@ -978,13 +987,14 @@ def hybrid_search(
     candidate_scores: dict[str, float] = {}
     vec_distances: dict[str, float] = {}
 
-    # 1. FTS5 BM25 leg (top 10 so weak tail doesn't defeat min_score)
+    # 1. FTS5 BM25 leg (top 10 so weak tail doesn't defeat scoring)
     with _db_lock:
         conn = _get_conn()
         try:
-            fts_rows = _fts_search(conn, query, limit=min(10, ktop * 2))
+            fts_rows, fts_and_ids, query_tokens = _fts_search(conn, query, limit=min(10, ktop * 2))
         finally:
             conn.close()
+    fts_ids = {row["note_id"] for row in fts_rows}
     for rank, row in enumerate(fts_rows, start=1):
         candidate_scores[row["note_id"]] = candidate_scores.get(row["note_id"], 0.0) + 1.0 / (k_rrf + rank)
 
@@ -1038,9 +1048,15 @@ def hybrid_search(
             continue
 
         rrf = candidate_scores.get(row["note_id"], 0.0)
+        in_fts = row["note_id"] in fts_ids
+        in_vec = row["note_id"] in vec_distances
         dist = vec_distances.get(row["note_id"])
-        # Penalize or drop weak single-leg matches
-        if rrf < min_score and (dist is None or dist > 0.45):
+
+        # Keep only: dual-leg agreement, strong vector hit, or exact/single-token FTS match
+        strong_vec = in_vec and dist is not None and dist <= MAX_VEC_DIST_STRICT
+        strong_fts = in_fts and (len(query_tokens) == 1 or row["note_id"] in fts_and_ids)
+        print(f"[RAG] {row['title']} | fts={in_fts} and={row['note_id'] in fts_and_ids} dist={dist}")
+        if not ((in_fts and in_vec) or strong_vec or strong_fts):
             continue
 
         rec = _recency_score(row["date"])
