@@ -348,7 +348,6 @@ class computer_agent:
 
     def _get_screenshot_for_llm(self):
         screenshot = pyautogui.screenshot()
-        screenshot.save(_PROJECT_ROOT / "debug_screenshot.png")
         return screenshot
 
     def app_open(self, app: str):
