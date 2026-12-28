@@ -34,6 +34,8 @@ class Web_layer_perser:
         self.active_client: Optional[websockets.WebSocketServerProtocol] = None
         self._client_lock = threading.Lock()
         self._connected_event = threading.Event()
+        self._miss_cooldown_until: float = 0.0
+        self._overlay_enabled: bool = True
 
         # Request-Response futures correlation (thread-safe across caller & loop threads)
         self._pending_requests: Dict[str, ThreadFuture] = {}
@@ -135,13 +137,13 @@ class Web_layer_perser:
         msg_event = data.get("event")
 
         if msg_action == "PING":
-            # Echo PONG back
+            # Already on the event loop thread: schedule directly with create_task
             if self._loop and self.active_client:
-                asyncio.run_coroutine_threadsafe(
-                    self.active_client.send(json.dumps({"action": "PONG", "timestamp": time.time()})),
-                    self._loop
+                asyncio.create_task(
+                    self.active_client.send(json.dumps({"action": "PONG", "timestamp": time.time()}))
                 )
         elif msg_event == "CLIENT_READY":
+            self._miss_cooldown_until = 0.0
             logger.info(f"[Bridge] Extension handshake complete: {data.get('agent')}")
 
     def is_connected(self) -> bool:
@@ -149,11 +151,45 @@ class Web_layer_perser:
         with self._client_lock:
             return self.active_client is not None
 
-    def wait_for_connection(self, timeout: float = 3.0) -> bool:
-        """Waits up to `timeout` seconds for the Chrome Extension WebSocket handshake."""
+    def wait_for_connection(self, timeout: float = 2.0, cooldown: float = 15.0) -> bool:
+        """Waits up to `timeout` seconds for the Chrome Extension WebSocket handshake.
+        After a miss, skips waiting for `cooldown` seconds so subsequent turns fall back immediately.
+        """
         if self.is_connected():
+            self._miss_cooldown_until = 0.0
             return True
-        return self._connected_event.wait(timeout=timeout)
+        now = time.perf_counter()
+        if now < self._miss_cooldown_until:
+            return False
+        connected = self._connected_event.wait(timeout=timeout)
+        if connected:
+            self._miss_cooldown_until = 0.0
+            return True
+        self._miss_cooldown_until = time.perf_counter() + cooldown
+        return False
+
+    def send_notify(self, action: str, **kwargs) -> bool:
+        """Fire-and-forget notification to Chrome Extension (never blocks waiting for ACK)."""
+        if not self._is_running:
+            self.start()
+        if not self.is_connected() or not self._loop:
+            return False
+        payload = {"action": action, "notify": True, **kwargs}
+
+        async def _send():
+            with self._client_lock:
+                client = self.active_client
+            if client:
+                try:
+                    await client.send(json.dumps(payload))
+                except Exception:
+                    pass
+
+        try:
+            self._loop.call_soon_threadsafe(lambda: asyncio.create_task(_send()))
+            return True
+        except Exception:
+            return False
 
     def send_command(self, action: str, timeout: float = 5.0, **kwargs) -> Dict[str, Any]:
         """
@@ -198,14 +234,14 @@ class Web_layer_perser:
 
     # ── High-Level Agent Methods ─────────────────────────────────────────────
 
-    def scan_web(self, timeout: float = 4.0) -> Tuple[List[Dict[str, Any]], float]:
+    def scan_web(self, timeout: float = 4.0, include_tabs: bool = True) -> Tuple[List[Dict[str, Any]], float]:
         """
         Scans active browser tab viewport for interactive elements.
         Returns a tuple of (raw_elements, scan_duration_ms), 100% schema-compatible
         with computer_worker's universal element structure.
         """
         t0 = time.perf_counter()
-        response = self.send_command("SCAN_VIEWPORT", timeout=timeout)
+        response = self.send_command("SCAN_VIEWPORT", timeout=timeout, options={"include_tabs": include_tabs})
         duration_ms = (time.perf_counter() - t0) * 1000
 
         if response.get("status") != "success":
@@ -214,7 +250,8 @@ class Web_layer_perser:
             return [], duration_ms
 
         self.last_active_tab = response.get("active_tab", {})
-        self.last_tabs_list = response.get("tabs", [])
+        if include_tabs and "tabs" in response:
+            self.last_tabs_list = response.get("tabs", [])
         self.last_viewport = response.get("viewport", {})
 
         active_title = self.last_active_tab.get("title") or "Google Chrome"
@@ -287,11 +324,29 @@ class Web_layer_perser:
         self.persed_data = raw_elements
         return raw_elements, duration_ms
 
+    def get_page_state(self, timeout: float = 0.35) -> Optional[Dict[str, Any]]:
+        """Lightweight JS state probe (url, title, readyState, lastMutationAt, scrollY) for adaptive polling."""
+        try:
+            if not self.is_connected():
+                return None
+            resp = self.send_command("GET_PAGE_STATE", timeout=timeout)
+            if resp.get("status") == "success":
+                return resp
+        except Exception:
+            return None
+        return None
+
+    def execute_batch(self, steps: List[Dict[str, Any]], timeout: float = 5.0) -> Dict[str, Any]:
+        """Executes a deterministic sequence of DOM steps back-to-back inside the extension."""
+        return self.send_command("EXECUTE_BATCH", timeout=timeout, steps=steps)
+
     def set_worker_status(self, is_working: bool, message: str = "AI Agent Working..."):
-        """Activates or deactivates the animated neon blue gradient border & badge in Chrome."""
+        """Fire-and-forget update for the Chrome overlay border & badge."""
+        if not self._overlay_enabled:
+            return
         try:
             if self.is_connected():
-                self.send_command("SET_WORKER_STATUS", timeout=1.5, is_working=is_working, message=message)
+                self.send_notify("SET_WORKER_STATUS", is_working=is_working, message=message)
         except Exception as e:
             logger.debug(f"[Bridge] Failed to update worker status overlay: {e}")
 

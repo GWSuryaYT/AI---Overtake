@@ -485,8 +485,18 @@ async def _execute_tool_call(name: str, args: dict) -> tuple[str, bool]:
             launch_only = bool(args.get("launch_only", False))
             outputs = []
             if app:
+                from .computer_worker import _get_foreground_hwnd_and_title
+                prev_hwnd, prev_title = _get_foreground_hwnd_and_title()
                 await asyncio.to_thread(worker.app_open, app)
-                await asyncio.sleep(2.5)
+                app_low = app.lower().strip()
+                deadline = time.perf_counter() + 2.5
+                await asyncio.sleep(0.2)
+                while time.perf_counter() < deadline:
+                    cur_hwnd, cur_title = _get_foreground_hwnd_and_title()
+                    if (cur_hwnd and cur_hwnd != prev_hwnd) or (app_low and app_low in cur_title.lower() and cur_title != prev_title):
+                        await asyncio.sleep(0.15)
+                        break
+                    await asyncio.sleep(0.08)
                 outputs.append(f"Launched app '{app}'.")
             if goal and not launch_only:
                 hints = await _build_worker_hints(goal, args.get("extra_context", ""))
@@ -721,7 +731,7 @@ async def generate_response_stream(
                 "stream": True,
                 "tools": ALL_TOOLS,
                 "generation_config": {
-                    "thinking_level": "minimal"
+                    "thinking_level": "low"
                 },
             }
             if active_session.last_interaction_id:
@@ -740,7 +750,7 @@ async def generate_response_stream(
                     stream=True,
                     tools=ALL_TOOLS,
                     generation_config={
-                        "thinking_level": "minimal"
+                        "thinking_level": "low"
                     },
                 )
             else:

@@ -119,7 +119,44 @@ def is_point_visible_to_window(x: int, y: int, expected_hwnd: int) -> bool:
     return root_hit == root_expected
 
 
-def scan_desktop(max_depth: int = 25):
+def is_window_visible_on_screen(hwnd: int, rect) -> bool:
+    """Fast 9-point WindowFromPoint probe (corners + edge midpoints + center)
+    to skip windows buried beneath multiple side-by-side windows without calling UIA.
+    """
+    left = max(0, rect[0])
+    top = max(0, rect[1])
+    right = min(SCREEN_WIDTH - 1, rect[2])
+    bottom = min(SCREEN_HEIGHT - 1, rect[3])
+    if right <= left or bottom <= top:
+        return False
+    mx = (left + right) // 2
+    my = (top + bottom) // 2
+    pad_x = min(12, max(1, (right - left) // 6))
+    pad_y = min(12, max(1, (bottom - top) // 6))
+    points = (
+        (mx, my),
+        (left + pad_x, top + pad_y),
+        (right - pad_x, top + pad_y),
+        (left + pad_x, bottom - pad_y),
+        (right - pad_x, bottom - pad_y),
+        (mx, top + pad_y),
+        (mx, bottom - pad_y),
+        (left + pad_x, my),
+        (right - pad_x, my),
+    )
+    for px, py in points:
+        if is_point_visible_to_window(px, py, hwnd):
+            return True
+    return False
+
+
+def _get_window_title(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(hwnd, buf, 256)
+    return buf.value.strip()
+
+
+def scan_desktop(max_depth: int = 25, skip_chrome: bool = False):
     """
     Scans the desktop adhering to Z-order and prunes dead branches recursively.
     Captures current text values for EditControl/ComboBoxControl elements.
@@ -208,9 +245,19 @@ def scan_desktop(max_depth: int = 25):
 
     with auto.UIAutomationInitializerInThread():
         for hwnd, win_rect in z_windows:
-            # 1. Skip completely covered windows
+            # 1. Skip completely covered windows (single-window check + multi-window 9-point probe)
             if is_rect_fully_occluded(win_rect, covered_regions):
                 continue
+            if not is_window_visible_on_screen(hwnd, win_rect):
+                covered_regions.append(win_rect)
+                continue
+
+            # Optionally skip re-walking Chrome via UIA when Web Bridge already handles it
+            if skip_chrome:
+                win_title_low = _get_window_title(hwnd).lower()
+                if "google chrome" in win_title_low:
+                    covered_regions.append(win_rect)
+                    continue
 
             control_window = auto.ControlFromHandle(hwnd)
             if not control_window or not control_window.Exists(0, 0):

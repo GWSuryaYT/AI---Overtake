@@ -444,7 +444,7 @@ async function handleIncomingPythonMessage(message) {
 
     case "SCAN_VIEWPORT": {
       try {
-        const allTabs = await chrome.tabs.query({});
+        const includeTabs = !(message.options && message.options.include_tabs === false);
         const activeTab = await getActiveTab();
 
         if (!activeTab || !activeTab.id) {
@@ -459,18 +459,22 @@ async function handleIncomingPythonMessage(message) {
 
         lastActiveTabId = activeTab.id;
 
-        // Simplified tab summary
-        const tabsSummary = allTabs.map((t) => ({
-          id: t.id,
-          title: t.title,
-          url: t.url,
-          active: t.id === activeTab.id
-        }));
+        // Only query/serialize all tabs when requested
+        let tabsSummary;
+        if (includeTabs) {
+          const allTabs = await chrome.tabs.query({});
+          tabsSummary = allTabs.map((t) => ({
+            id: t.id,
+            title: t.title,
+            url: t.url,
+            active: t.id === activeTab.id
+          }));
+        }
 
         // Ensure content script is ready (will be false on chrome://newtab, chrome://settings, etc.)
         const injected = await ensureContentScriptInjected(activeTab.id, activeTab.url);
         if (!injected) {
-          sendToPython({
+          const restrictedPayload = {
             action: "SCAN_VIEWPORT",
             requestId,
             status: "success",
@@ -482,12 +486,13 @@ async function handleIncomingPythonMessage(message) {
               url: activeTab.url,
               windowId: activeTab.windowId
             },
-            tabs: tabsSummary,
             viewport: {},
             window_metrics: {},
             elements_count: 0,
             elements: []
-          });
+          };
+          if (includeTabs) restrictedPayload.tabs = tabsSummary;
+          sendToPython(restrictedPayload);
           return;
         }
 
@@ -497,7 +502,7 @@ async function handleIncomingPythonMessage(message) {
           options: message.options || {}
         });
 
-        sendToPython({
+        const payload = {
           action: "SCAN_VIEWPORT",
           requestId,
           status: "success",
@@ -509,12 +514,13 @@ async function handleIncomingPythonMessage(message) {
             url: activeTab.url,
             windowId: activeTab.windowId
           },
-          tabs: tabsSummary,
           viewport: scanResult ? scanResult.viewport : {},
           window_metrics: scanResult ? scanResult.window_metrics : {},
           elements_count: scanResult && scanResult.elements ? scanResult.elements.length : 0,
           elements: scanResult ? scanResult.elements : []
-        });
+        };
+        if (includeTabs) payload.tabs = tabsSummary;
+        sendToPython(payload);
       } catch (err) {
         console.error("[Bridge Background] SCAN_VIEWPORT error:", err);
         sendToPython({
@@ -527,11 +533,14 @@ async function handleIncomingPythonMessage(message) {
       break;
     }
 
+    case "GET_PAGE_STATE":
+    case "EXECUTE_BATCH":
     case "CLICK_ELEMENT":
     case "FILL_ELEMENT":
     case "SCROLL":
     case "HIGHLIGHT_ELEMENT":
     case "SET_WORKER_STATUS": {
+      const isNotify = Boolean(message.notify) || !requestId;
       try {
         let tabId = message.tabId || message.tab_id || lastActiveTabId;
         if (!tabId) {
@@ -540,39 +549,47 @@ async function handleIncomingPythonMessage(message) {
         }
 
         if (!tabId) {
-          sendToPython({
-            action,
-            requestId,
-            status: "error",
-            error: "No target tab found."
-          });
+          if (!isNotify) {
+            sendToPython({
+              action,
+              requestId,
+              status: "error",
+              error: "No target tab found."
+            });
+          }
           return;
         }
 
         const injected = await ensureContentScriptInjected(tabId);
         if (!injected) {
-          sendToPython({
-            action,
-            requestId,
-            status: "skipped",
-            reason: "restricted_or_uninjectable_tab"
-          });
+          if (!isNotify) {
+            sendToPython({
+              action,
+              requestId,
+              status: "skipped",
+              reason: "restricted_or_uninjectable_tab"
+            });
+          }
           return;
         }
         const result = await chrome.tabs.sendMessage(tabId, message);
-        sendToPython({
-          action,
-          requestId,
-          status: "success",
-          ...result
-        });
+        if (!isNotify) {
+          sendToPython({
+            action,
+            requestId,
+            status: "success",
+            ...result
+          });
+        }
       } catch (err) {
-        sendToPython({
-          action,
-          requestId,
-          status: "error",
-          error: err.message
-        });
+        if (!isNotify) {
+          sendToPython({
+            action,
+            requestId,
+            status: "error",
+            error: err.message
+          });
+        }
       }
       break;
     }

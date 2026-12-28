@@ -17,6 +17,20 @@
   const elementRegistry = new Map();
   let overlayElement = null;
   let statusTextElement = null;
+  let lastMutationAt = Date.now();
+
+  try {
+    const mutationObserver = new MutationObserver(() => {
+      lastMutationAt = Date.now();
+    });
+    if (document.documentElement) {
+      mutationObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: false
+      });
+    }
+  } catch (e) {}
 
   /**
    * Inject or retrieve the worker gradient overlay
@@ -694,6 +708,56 @@
         case "SCROLL": {
           const res = executeScroll(request.direction || "down", request.amount || 450);
           sendResponse({ status: "success", ...res });
+          break;
+        }
+
+        case "GET_PAGE_STATE": {
+          sendResponse({
+            status: "success",
+            url: window.location.href,
+            title: document.title || "",
+            readyState: document.readyState,
+            lastMutationAt,
+            scrollY: Math.round(window.scrollY || 0)
+          });
+          break;
+        }
+
+        case "EXECUTE_BATCH": {
+          const steps = Array.isArray(request.steps) ? request.steps : [];
+          const startUrl = window.location.href;
+          const results = [];
+          let abortedAt = null;
+          for (let i = 0; i < steps.length; i++) {
+            const step = steps[i] || {};
+            if (i > 0 && window.location.href !== startUrl) {
+              abortedAt = i;
+              break;
+            }
+            try {
+              if (step.op === "click") {
+                results.push(executeClick(step.element_id));
+              } else if (step.op === "fill") {
+                results.push(executeFill(step.element_id, step.text || "", step.clear !== false, Boolean(step.submit)));
+              } else if (step.op === "scroll") {
+                results.push(executeScroll(step.direction || "down", step.amount || 450));
+              } else {
+                abortedAt = i;
+                break;
+              }
+            } catch (stepErr) {
+              results.push({ error: stepErr.message, stepIndex: i });
+              abortedAt = i;
+              break;
+            }
+          }
+          sendResponse({
+            status: abortedAt === null ? "success" : "partial",
+            executed: results.length,
+            aborted_at: abortedAt,
+            url: window.location.href,
+            results
+          });
           break;
         }
 
