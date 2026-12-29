@@ -19,9 +19,54 @@
   let statusTextElement = null;
   let lastMutationAt = Date.now();
 
+  function isOwnOverlayNode(node) {
+    if (!node) return false;
+    if (overlayElement && (node === overlayElement || overlayElement.contains(node))) {
+      return true;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE && node.classList) {
+      if (
+        node.classList.contains("ai-overtake-click-ripple") ||
+        node.classList.contains("ai-overtake-highlight")
+      ) {
+        return true;
+      }
+      const p = node.parentElement;
+      if (p && p.classList && p.classList.contains("ai-overtake-highlight")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   try {
-    const mutationObserver = new MutationObserver(() => {
-      lastMutationAt = Date.now();
+    const mutationObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (isOwnOverlayNode(m.target)) continue;
+        let onlyOverlay = true;
+        if (m.addedNodes.length === 0 && m.removedNodes.length === 0) {
+          onlyOverlay = false;
+        } else {
+          for (const n of m.addedNodes) {
+            if (!isOwnOverlayNode(n)) {
+              onlyOverlay = false;
+              break;
+            }
+          }
+          if (onlyOverlay) {
+            for (const n of m.removedNodes) {
+              if (!isOwnOverlayNode(n)) {
+                onlyOverlay = false;
+                break;
+              }
+            }
+          }
+        }
+        if (!onlyOverlay) {
+          lastMutationAt = Date.now();
+          break;
+        }
+      }
     });
     if (document.documentElement) {
       mutationObserver.observe(document.documentElement, {
@@ -257,12 +302,12 @@
     if (!el.isConnected) return false;
     if (el.disabled) return false;
 
-    // Fast style check
+    // Fast style check (allow low-opacity overlays like Amazon's input.a-button-input; only drop strictly 0)
     const style = window.getComputedStyle(el);
     if (
       style.display === "none" ||
       style.visibility === "hidden" ||
-      parseFloat(style.opacity) <= 0.02 ||
+      parseFloat(style.opacity) === 0 ||
       el.getAttribute("aria-hidden") === "true"
     ) {
       return false;
@@ -379,13 +424,16 @@
     const osInnerWidth = window.innerWidth;
     const osInnerHeight = window.innerHeight;
 
-    const browserChromeOffsetX = osOuterWidth - osInnerWidth;
-    const browserChromeOffsetY = osOuterHeight - osInnerHeight;
+    const dpr = window.devicePixelRatio || 1;
+    // Account for symmetric left/right window border instead of double-counting both borders
+    const sideBorder = Math.max(0, (osOuterWidth - osInnerWidth) / 2);
+    const chromeOffsetY = Math.max(0, osOuterHeight - osInnerHeight - sideBorder);
 
-    const screenX = osWindowX + browserChromeOffsetX + clientX;
-    const screenY = osWindowY + browserChromeOffsetY + clientY;
-    const screenCenterX = osWindowX + browserChromeOffsetX + clientCenterX;
-    const screenCenterY = osWindowY + browserChromeOffsetY + clientCenterY;
+    // Physical OS screen pixels (matches PyAutoGUI under SetProcessDpiAwareness(2))
+    const screenX = (osWindowX + sideBorder + clientX) * dpr;
+    const screenY = (osWindowY + chromeOffsetY + clientY) * dpr;
+    const screenCenterX = (osWindowX + sideBorder + clientCenterX) * dpr;
+    const screenCenterY = (osWindowY + chromeOffsetY + clientCenterY) * dpr;
 
     return {
       client: {
@@ -409,11 +457,6 @@
    * Scan active viewport for all actionable interactive elements
    */
   function scanViewport() {
-    setWorkerStatus(true, "Scanning Viewport...");
-    setTimeout(() => {
-      // Keep active if requested, or fade to idle
-    }, 1500);
-
     elementRegistry.clear();
 
     // 1. Broad selector query covering standard HTML + ARIA + event markup
@@ -439,18 +482,24 @@
 
     const primaryCandidates = Array.from(document.querySelectorAll(primaryQuery));
 
-    // 2. Secondary scan: find custom clickable styled containers (div, span, li, svg with cursor: pointer)
-    const secondaryQuery = "div, span, li, svg, [class*='btn'], [class*='button'], [class*='clickable']";
-    const potentialCustomNodes = Array.from(document.querySelectorAll(secondaryQuery));
+    // 2. Secondary scan: fast viewport-pruned sweep for custom pointer clickables
+    // Avoids calling getComputedStyle() on thousands of offscreen/tiny DOM nodes (e.g. Amazon).
+    const primarySet = new Set(primaryCandidates);
     const pointerCustomNodes = [];
-
-    for (const node of potentialCustomNodes) {
-      if (node.closest("#ai-overtake-worker-overlay") || node.classList.contains("ai-overtake-highlight")) {
-        continue;
-      }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const secondaryQuery = "[class*='btn'], [class*='button'], [class*='clickable'], [data-testid], [data-action]";
+    const secondaryCandidates = document.querySelectorAll(secondaryQuery);
+    for (let i = 0; i < secondaryCandidates.length; i++) {
+      const node = secondaryCandidates[i];
+      if (primarySet.has(node)) continue;
+      if (isOwnOverlayNode(node)) continue;
+      // Only check computed style on nodes that are actually inside the viewport
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 4 || rect.height < 4) continue;
+      if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
       try {
-        const style = window.getComputedStyle(node);
-        if (style.cursor === "pointer") {
+        if (window.getComputedStyle(node).cursor === "pointer") {
           pointerCustomNodes.push(node);
         }
       } catch (e) {}
@@ -458,7 +507,7 @@
 
     // Combine and remove references to our own overlay
     const allCandidates = Array.from(new Set([...primaryCandidates, ...pointerCustomNodes])).filter((el) => {
-      return !el.closest("#ai-overtake-worker-overlay") && !el.classList.contains("ai-overtake-highlight");
+      return !isOwnOverlayNode(el);
     });
 
     // 3. Filter to truly visible nodes
@@ -556,43 +605,60 @@
   }
 
   /**
-   * Execute programmatic click on an element
+   * If scanner grabbed a wrapper <span>/<div> around an Amazon/framework submit control, descend into it.
    */
-  function executeClick(elementId) {
-    const el = elementRegistry.get(Number(elementId));
-    if (!el || !document.contains(el)) {
+  function resolveClickableTarget(el) {
+    if (!el) return el;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "span" || tag === "div") {
+      const inner = el.querySelector('input[type="submit"], input[type="button"], button:not([disabled]), a[href]');
+      if (inner) return inner;
+    }
+    return el;
+  }
+
+  /**
+   * Prepare element for a trusted CDP click: unwrap, scroll into view, draw feedback, return CSS viewport coords.
+   */
+  function prepClick(elementId) {
+    const rawEl = elementRegistry.get(Number(elementId));
+    if (!rawEl || !document.contains(rawEl)) {
       throw new Error(`Element #${elementId} not found or no longer present in DOM.`);
     }
-
-    setWorkerStatus(true, `Clicking #${elementId}...`);
-
-    const rect = el.getBoundingClientRect();
-    showClickEffect(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    highlightElement(el, elementId, 800);
-
+    const el = resolveClickableTarget(rawEl);
     el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const rect = el.getBoundingClientRect();
+    const cx = Math.min(Math.max(rect.left + rect.width / 2, 1), window.innerWidth - 1);
+    const cy = Math.min(Math.max(rect.top + rect.height / 2, 1), window.innerHeight - 1);
+    showClickEffect(cx, cy);
+    highlightElement(el, elementId, 600);
+    return {
+      x: Math.round(cx),
+      y: Math.round(cy),
+      tag: el.tagName.toLowerCase()
+    };
+  }
+
+  /**
+   * Fallback programmatic click (single proper click path — NO double click)
+   */
+  function executeClick(elementId) {
+    const { x, y, tag } = prepClick(elementId);
+    const el = resolveClickableTarget(elementRegistry.get(Number(elementId)));
     el.focus();
 
-    const mouseEvents = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
-    for (const eventName of mouseEvents) {
-      const evt = new MouseEvent(eventName, {
-        bubbles: true,
-        cancelable: true,
-        view: window
-      });
-      el.dispatchEvent(evt);
-    }
-
-    if (typeof el.click === "function") {
-      el.click();
-    }
-
-    setTimeout(() => setWorkerStatus(false), 800);
+    const opts = { bubbles: true, cancelable: true, view: window, button: 0, clientX: x, clientY: y };
+    el.dispatchEvent(new PointerEvent("pointerdown", { ...opts, pointerType: "mouse", isPrimary: true }));
+    el.dispatchEvent(new MouseEvent("mousedown", { ...opts, buttons: 1 }));
+    el.dispatchEvent(new PointerEvent("pointerup", { ...opts, pointerType: "mouse", isPrimary: true }));
+    el.dispatchEvent(new MouseEvent("mouseup", opts));
+    el.click(); // NOT preceded by dispatchEvent(new MouseEvent("click"))
 
     return {
       element_id: elementId,
       clicked: true,
-      tag: el.tagName.toLowerCase()
+      trusted: false,
+      tag
     };
   }
 
@@ -640,8 +706,6 @@
       }
     }
 
-    setTimeout(() => setWorkerStatus(false), 800);
-
     return {
       element_id: elementId,
       value: text,
@@ -654,10 +718,8 @@
    * Execute scroll action
    */
   function executeScroll(direction = "down", amount = 450) {
-    setWorkerStatus(true, `Scrolling ${direction}...`);
     const delta = direction === "up" ? -Math.abs(amount) : Math.abs(amount);
     window.scrollBy({ top: delta, behavior: "smooth" });
-    setTimeout(() => setWorkerStatus(false), 600);
     return {
       direction,
       amount,
@@ -685,6 +747,13 @@
         case "SCAN_VIEWPORT": {
           const scanData = scanViewport();
           sendResponse(scanData);
+          break;
+        }
+
+        case "PREP_CLICK": {
+          const elementId = request.element_id || request.id;
+          const res = prepClick(elementId);
+          sendResponse({ status: "success", ...res });
           break;
         }
 

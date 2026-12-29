@@ -604,10 +604,12 @@ class computer_agent:
         self,
         pre_state: Optional[dict],
         grace_s: float = 0.08,
-        max_wait_s: float = 0.9,
+        max_wait_s: float = 1.2,
+        expect_nav: bool = False,
     ) -> None:
         time.sleep(grace_s)
-        deadline = time.perf_counter() + max_wait_s
+        start = time.perf_counter()
+        deadline = start + max_wait_s
         last_sig = None
         stable_since: Optional[float] = None
         saw_change = False
@@ -617,9 +619,15 @@ class computer_agent:
         pre_scroll = (pre_state or {}).get("scrollY")
 
         while time.perf_counter() < deadline:
-            cur = self.web_perser.get_page_state(timeout=0.25)
+            cur = self.web_perser.get_page_state(timeout=0.35)
             if not cur:
-                break
+                # Tab is unloading/navigating or renderer is busy: WAIT, don't break!
+                saw_change = True
+                last_sig = None
+                stable_since = None
+                time.sleep(0.12)
+                continue
+
             cur_url = cur.get("url")
             cur_title = cur.get("title")
             cur_mut = cur.get("lastMutationAt")
@@ -639,13 +647,13 @@ class computer_agent:
             if cur_sig == last_sig:
                 if stable_since is None:
                     stable_since = now
-                if ready == "complete" and (now - stable_since) >= 0.10:
-                    if saw_change or (now - (deadline - max_wait_s)) >= 0.18:
-                        break
+                min_wait = 0.55 if expect_nav and not saw_change else 0.18
+                if ready == "complete" and (now - stable_since) >= 0.12 and (saw_change or (now - start) >= min_wait):
+                    break
             else:
                 last_sig = cur_sig
                 stable_since = None
-            time.sleep(0.065)
+            time.sleep(0.08)
 
     def _wait_for_settle_desktop(
         self,
@@ -713,6 +721,7 @@ class computer_agent:
         is_web_mode: bool,
         id_remap: dict,
         raw_element_map: dict,
+        force_os_click: bool = False,
     ) -> tuple[bool, bool, str]:
         """Executes one StepAction. Returns (ok, used_dom, short_label)."""
         orig_id = id_remap.get(step.element_id) if step.element_id is not None else None
@@ -752,7 +761,7 @@ class computer_agent:
                 return False, False, short_desc
 
             dom_handled = False
-            if is_web_mode and orig_id is not None:
+            if is_web_mode and orig_id is not None and not force_os_click:
                 try:
                     if step.action == ActionType.CLICK:
                         resp = self.web_perser.click_element(orig_id)
@@ -905,11 +914,22 @@ class computer_agent:
                     if want_web:
                         self.web_perser.set_worker_status(True, f"Turn {turn}: Analyzing web page...")
                         include_tabs = (turn == 1) or (self.web_perser.last_active_tab.get("url") != last_web_url)
-                        els, _ = self.web_perser.scan_web(include_tabs=include_tabs)
-                        if els:
-                            return True, els, self.web_perser.last_active_tab.get("url") or "", (time.perf_counter() - t0) * 1000
+                        for attempt in range(2):
+                            try:
+                                els, _ = self.web_perser.scan_web(
+                                    timeout=5.0 if attempt == 0 else 6.0,
+                                    include_tabs=include_tabs,
+                                )
+                                if els:
+                                    return True, els, self.web_perser.last_active_tab.get("url") or "", (time.perf_counter() - t0) * 1000
+                                break
+                            except Exception as scan_err:
+                                print(f"[Bridge] scan_web attempt {attempt + 1} failed: {scan_err}")
+                                if attempt == 0:
+                                    time.sleep(0.5)
+                        # Graceful fallback instead of crashing the whole task
                         els, _ = scan_desktop(max_depth=25, skip_chrome=False)
-                        return False, els, "", (time.perf_counter() - t0) * 1000
+                        return False, els, self.web_perser.last_active_tab.get("url") or "", (time.perf_counter() - t0) * 1000
                     els, _ = scan_desktop(max_depth=25, skip_chrome=self.web_perser.is_connected())
                     return False, els, "", (time.perf_counter() - t0) * 1000
 
@@ -1043,29 +1063,30 @@ class computer_agent:
                     sys_instr = SYSTEM_INSTRUCTION_TEXT
 
                 t_llm = time.perf_counter()
-                # results = self.ai_client.models.generate_content(
-                #     model="gemini-3.1-flash-lite",
-                #     contents=contents,
-                #     config=types.GenerateContentConfig(
-                #         system_instruction=sys_instr,
-                #         response_mime_type="application/json",
-                #         response_schema=UIAction,
-                #         thinking_config=types.ThinkingConfig(thinking_budget=0),
-                #         max_output_tokens=550,
-                #     ),
-                # )
-                # --- A/B option: Gemini 3.5 Flash-Lite (uses thinking_level, NOT thinking_budget) ---
                 results = self.ai_client.models.generate_content(
-                    model="gemini-3.5-flash-lite",
+                    model="gemini-3.1-flash-lite",
                     contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=sys_instr,
                         response_mime_type="application/json",
                         response_schema=UIAction,
-                        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
+                        thinking_config=types.ThinkingConfig(thinking_budget=0),
+                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                         max_output_tokens=550,
                     ),
                 )
+                # --- A/B option: Gemini 3.5 Flash-Lite (uses thinking_level, NOT thinking_budget) ---
+                # results = self.ai_client.models.generate_content(
+                #     model="gemini-3.5-flash-lite",
+                #     contents=contents,
+                #     config=types.GenerateContentConfig(
+                #         system_instruction=sys_instr,
+                #         response_mime_type="application/json",
+                #         response_schema=UIAction,
+                #         thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
+                #         max_output_tokens=550,
+                #     ),
+                # )
                 llm_ms = (time.perf_counter() - t_llm) * 1000
 
                 session_tokens["input_tokens"] += results.usage_metadata.prompt_token_count or 0
@@ -1080,7 +1101,20 @@ class computer_agent:
                     self._prev_turn_requested_shot = force_next_shot
                     force_next_shot = bool(command.need_screenshot)
                     mode_tag = f"VISION:{media_res.name.split('_')[-1]}" if attach_shot and media_res else "TEXT"
-                    actions_label = " -> ".join(s.action.value.upper() for s in command.actions)
+
+                    def _fmt_step(s: StepAction) -> str:
+                        lbl = s.action.value.upper()
+                        if s.element_id is not None:
+                            lbl += f"#{s.element_id}"
+                        elif s.box_2d:
+                            lbl += f"@{s.box_2d}"
+                        if s.text_to_type:
+                            lbl += f'"{s.text_to_type[:20]}"'
+                        if s.submit:
+                            lbl += "[enter]"
+                        return lbl
+
+                    actions_label = " -> ".join(_fmt_step(s) for s in command.actions)
                     print(f"[{mode_tag}] Executing ({len(command.actions)}): {actions_label} | {command.thought}")
                     if is_web_mode:
                         self.web_perser.set_worker_status(True, f"Turn {turn}: {actions_label}")
@@ -1113,9 +1147,17 @@ class computer_agent:
                 last_action_type = first_step.action
                 batch_len = len(command.actions)
 
+                # Bypass DOM click when a previous click appears to have had no effect (loop/noop)
+                force_os_click = is_web_mode and (
+                    session.noop_count >= 1 or session._detect_cycle() is not None
+                )
+                if force_os_click:
+                    print("[Fallback] Bypassing DOM click -> forcing real OS click due to noop/cycle.")
+
                 # Check if entire batch can run as a single Chrome EXECUTE_BATCH RPC
                 dom_batch_eligible = (
                     is_web_mode
+                    and not force_os_click
                     and batch_len >= 2
                     and all(
                         (
@@ -1195,7 +1237,7 @@ class computer_agent:
                                     break
 
                         ok, _, s_desc = self._execute_single_step(
-                            step, is_web_mode, id_remap, raw_element_map
+                            step, is_web_mode, id_remap, raw_element_map, force_os_click=force_os_click
                         )
                         if not ok:
                             aborted_note = f"Executed {idx}/{batch_len} steps; failed on '{s_desc}'"
@@ -1234,8 +1276,14 @@ class computer_agent:
                 t_settle = time.perf_counter()
                 if last_action_type not in (ActionType.OPEN_APP, ActionType.OPEN_WEBSITE, ActionType.WAIT):
                     if is_web_mode:
-                        grace = 0.12 if last_action_type == ActionType.CLICK else 0.08
-                        self._wait_for_settle_web(pre_web_state, grace_s=grace, max_wait_s=0.9)
+                        expect_nav = any(s.submit for s in command.actions) or last_action_type == ActionType.CLICK
+                        grace = 0.15 if expect_nav else 0.08
+                        self._wait_for_settle_web(
+                            pre_web_state,
+                            grace_s=grace,
+                            max_wait_s=2.5 if expect_nav else 0.9,
+                            expect_nav=expect_nav,
+                        )
                     else:
                         self._wait_for_settle_desktop(pre_hwnd, pre_title, pre_hash, grace_s=0.07, max_wait_s=0.85)
                 settle_ms = (time.perf_counter() - t_settle) * 1000
@@ -1336,4 +1384,4 @@ if __name__ == "__main__":
     obj = computer_agent()
     print("Starting in 3sec please close the vscode window.")
     time.sleep(3)
-    obj.work("go to crunchyroll acc then open it then within it go and search sword art online and add it to my watchlist")
+    obj.work("open gmail then mail to ncdas293@gmail.com then write this subject: hey there here is ur purchase details , compose: your fish tank price is 980INR please collect it from the front desk thank you")

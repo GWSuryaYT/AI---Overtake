@@ -731,7 +731,7 @@ async def generate_response_stream(
                 "stream": True,
                 "tools": ALL_TOOLS,
                 "generation_config": {
-                    "thinking_level": "low"
+                    "thinking_level": "minimal"
                 },
             }
             if active_session.last_interaction_id:
@@ -750,7 +750,7 @@ async def generate_response_stream(
                     stream=True,
                     tools=ALL_TOOLS,
                     generation_config={
-                        "thinking_level": "low"
+                        "thinking_level": "minimal"
                     },
                 )
             else:

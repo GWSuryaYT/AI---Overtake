@@ -15,6 +15,61 @@ let currentWsUrl = DEFAULT_WS_URL;
 let connectionState = "DISCONNECTED"; // "CONNECTED" | "CONNECTING" | "DISCONNECTED"
 let lastActiveTabId = null;
 
+// Track tabs with an attached chrome.debugger session for trusted (isTrusted: true) clicks
+const attachedTabs = new Set();
+
+async function ensureDebuggerAttached(tabId) {
+  if (attachedTabs.has(tabId)) return true;
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3");
+    attachedTabs.add(tabId);
+    return true;
+  } catch (err) {
+    const msg = String(err.message || err);
+    if (msg.includes("Another debugger")) {
+      return false; // DevTools is open on this tab
+    }
+    if (msg.includes("Already attached")) {
+      attachedTabs.add(tabId);
+      return true;
+    }
+    console.warn("[Bridge Background] debugger.attach failed:", err);
+    return false;
+  }
+}
+
+async function detachDebugger(tabId) {
+  if (!attachedTabs.has(tabId)) return;
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch (_) {}
+  attachedTabs.delete(tabId);
+}
+
+chrome.debugger.onDetach.addListener((source) => {
+  if (source.tabId) attachedTabs.delete(source.tabId);
+});
+
+async function dispatchTrustedClick(tabId, x, y, clickCount = 1) {
+  const attached = await ensureDebuggerAttached(tabId);
+  if (!attached) return false;
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x,
+    y,
+    button: "left",
+    clickCount
+  });
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x,
+    y,
+    button: "left",
+    clickCount
+  });
+  return true;
+}
+
 // Initialize stored URL or set default and connect immediately
 function initAndConnect() {
   chrome.storage.local.get(["wsUrl"], (res) => {
@@ -65,7 +120,10 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
   }
 });
 
-chrome.tabs.onActivated.addListener(() => {
+chrome.tabs.onActivated.addListener((info) => {
+  if (info && info.tabId) {
+    lastActiveTabId = info.tabId;
+  }
   if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
     initAndConnect();
   }
@@ -273,6 +331,16 @@ function isRestrictedUrl(url) {
   return restrictedPrefixes.some((prefix) => url.startsWith(prefix));
 }
 
+function withTimeout(promise, ms, label = "operation") {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    })
+  ]);
+}
+
 /**
  * Ensure content script is injected into tab
  */
@@ -290,23 +358,31 @@ async function ensureContentScriptInjected(tabId, tabUrl = null) {
   }
 
   try {
-    const ping = await chrome.tabs.sendMessage(tabId, { action: "PING_CONTENT" });
+    const ping = await withTimeout(
+      chrome.tabs.sendMessage(tabId, { action: "PING_CONTENT" }),
+      500,
+      "PING_CONTENT"
+    );
     if (ping && ping.status === "pong") {
       return true;
     }
   } catch (e) {
-    // Script not present, dynamically inject
+    // Script not present, dynamically inject immediately (do not wait for document_idle)
     try {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ["content.js"]
-      });
-      await chrome.scripting.insertCSS({
+      await withTimeout(
+        chrome.scripting.executeScript({
+          target: { tabId },
+          files: ["content.js"],
+          injectImmediately: true
+        }),
+        2000,
+        "executeScript"
+      );
+      chrome.scripting.insertCSS({
         target: { tabId },
         files: ["content.css"]
-      });
-      // Small pause to allow initialization
-      await new Promise((r) => setTimeout(r, 100));
+      }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 60));
       return true;
     } catch (injectErr) {
       console.warn(`[Bridge Background] Could not inject into tab ${tabId}:`, injectErr);
@@ -496,11 +572,15 @@ async function handleIncomingPythonMessage(message) {
           return;
         }
 
-        // Tell content script to scan viewport elements
-        const scanResult = await chrome.tabs.sendMessage(activeTab.id, {
-          action: "SCAN_VIEWPORT",
-          options: message.options || {}
-        });
+        // Tell content script to scan viewport elements (with JS-side timeout)
+        const scanResult = await withTimeout(
+          chrome.tabs.sendMessage(activeTab.id, {
+            action: "SCAN_VIEWPORT",
+            options: message.options || {}
+          }),
+          2500,
+          "SCAN_VIEWPORT"
+        );
 
         const payload = {
           action: "SCAN_VIEWPORT",
@@ -560,6 +640,11 @@ async function handleIncomingPythonMessage(message) {
           return;
         }
 
+        // Detach debugger cleanly when worker stops
+        if (action === "SET_WORKER_STATUS" && !message.is_working) {
+          await detachDebugger(tabId);
+        }
+
         const injected = await ensureContentScriptInjected(tabId);
         if (!injected) {
           if (!isNotify) {
@@ -572,6 +657,113 @@ async function handleIncomingPythonMessage(message) {
           }
           return;
         }
+
+        // Trusted CDP click flow: attach debugger BEFORE measuring viewport rect
+        if (action === "CLICK_ELEMENT") {
+          const elementId = message.element_id || message.id;
+          const attached = await ensureDebuggerAttached(tabId);
+          if (attached) {
+            const prep = await chrome.tabs.sendMessage(tabId, {
+              action: "PREP_CLICK",
+              element_id: elementId
+            });
+            if (prep && prep.status === "success" && typeof prep.x === "number" && typeof prep.y === "number") {
+              const trustedOk = await dispatchTrustedClick(tabId, prep.x, prep.y, 1);
+              if (trustedOk) {
+                if (!isNotify) {
+                  sendToPython({
+                    action,
+                    requestId,
+                    status: "success",
+                    element_id: elementId,
+                    clicked: true,
+                    trusted: true,
+                    tag: prep.tag || "",
+                    x: prep.x,
+                    y: prep.y
+                  });
+                }
+                return;
+              }
+            }
+          }
+          // Fallback to fixed synthetic executeClick if debugger could not attach (e.g. DevTools open)
+        }
+
+        // Trusted CDP clicks inside EXECUTE_BATCH when possible
+        if (action === "EXECUTE_BATCH" && Array.isArray(message.steps)) {
+          const attached = await ensureDebuggerAttached(tabId);
+          if (attached) {
+            const startState = await chrome.tabs.sendMessage(tabId, { action: "GET_PAGE_STATE" }).catch(() => null);
+            const startUrl = startState && startState.url ? startState.url : null;
+            const results = [];
+            let abortedAt = null;
+            for (let i = 0; i < message.steps.length; i++) {
+              const step = message.steps[i] || {};
+              if (i > 0 && startUrl) {
+                const curState = await chrome.tabs.sendMessage(tabId, { action: "GET_PAGE_STATE" }).catch(() => null);
+                if (curState && curState.url && curState.url !== startUrl) {
+                  abortedAt = i;
+                  break;
+                }
+              }
+              try {
+                if (step.op === "click") {
+                  const prep = await chrome.tabs.sendMessage(tabId, {
+                    action: "PREP_CLICK",
+                    element_id: step.element_id
+                  });
+                  if (!prep || prep.status !== "success") {
+                    throw new Error((prep && prep.error) || `PREP_CLICK failed for #${step.element_id}`);
+                  }
+                  const ok = await dispatchTrustedClick(tabId, prep.x, prep.y, 1);
+                  if (!ok) {
+                    const syn = await chrome.tabs.sendMessage(tabId, { action: "CLICK_ELEMENT", element_id: step.element_id });
+                    results.push(syn);
+                  } else {
+                    results.push({ element_id: step.element_id, clicked: true, trusted: true, tag: prep.tag });
+                  }
+                } else if (step.op === "fill") {
+                  const fillRes = await chrome.tabs.sendMessage(tabId, {
+                    action: "FILL_ELEMENT",
+                    element_id: step.element_id,
+                    text: step.text || "",
+                    clear: step.clear !== false,
+                    submit: Boolean(step.submit)
+                  });
+                  results.push(fillRes);
+                } else if (step.op === "scroll") {
+                  const scrollRes = await chrome.tabs.sendMessage(tabId, {
+                    action: "SCROLL",
+                    direction: step.direction || "down",
+                    amount: step.amount || 450
+                  });
+                  results.push(scrollRes);
+                } else {
+                  abortedAt = i;
+                  break;
+                }
+              } catch (stepErr) {
+                results.push({ error: stepErr.message, stepIndex: i });
+                abortedAt = i;
+                break;
+              }
+            }
+            if (!isNotify) {
+              sendToPython({
+                action,
+                requestId,
+                status: abortedAt === null ? "success" : "partial",
+                executed: results.length,
+                aborted_at: abortedAt,
+                trusted: true,
+                results
+              });
+            }
+            return;
+          }
+        }
+
         const result = await chrome.tabs.sendMessage(tabId, message);
         if (!isNotify) {
           sendToPython({
